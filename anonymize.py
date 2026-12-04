@@ -2,7 +2,7 @@
 title: anonymize.py
 description: "Filter for anonymizing and deanonymizing text and files using an external API. The filter can be toggled on/off and configured via valves."
 author: Mathias Gisch
-version: 1.9.2
+version: 1.9.3
 """
 
 import asyncio
@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 # Logged when the patch is installed. Open WebUI shows no version anywhere, so
 # this is the only way to tell from a log which source is actually running.
-_VERSION = "1.9.2"
+_VERSION = "1.9.3"
 
 # The oldest Open WebUI this filter is built for. 0.11.2 added the "request"
 # filter hook that Filter.request() lives on; before it, everything Open WebUI
@@ -608,8 +608,18 @@ def _json_mask_map(mask_map: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
     return sorted(mapping.items(), key=lambda item: len(item[0]), reverse=True)
 
 
+# Keys under which a tool call keeps its arguments as JSON text. Open WebUI
+# 0.13.2 added "original_arguments": prepare_tool_call() normalizes the
+# arguments (labels and approval flags stripped, types coerced, re-serialized)
+# and keeps the text as the model streamed it — i.e. as stream() returned it,
+# with the original values put back in. From 0.13.3 on get_provider_function()
+# replays that text instead of "arguments" whenever it is there, so it has to
+# be masked too.
+TOOL_CALL_ARGUMENT_KEYS = ("arguments", "original_arguments")
+
+
 def _tool_call_argument_holders(message: Dict[str, Any]):
-    """Yield every dict of one message that carries tool call arguments as text.
+    """Yield (dict, key) for every tool call argument text of one message.
 
     stream() puts the original values into the arguments of a tool call so the
     tool can find what it is asked for — and Open WebUI keeps exactly those
@@ -622,29 +632,30 @@ def _tool_call_argument_holders(message: Dict[str, Any]):
         "provider_function" — the call_tool dispatcher as the model wrote it,
         kept for the replay (0.13.0).
 
-    Only dicts whose "arguments" is a string are yielded: a dict of arguments
-    is serialized by Open WebUI later and would need a walk of its own.
+    Each of them may carry the text under every key of TOOL_CALL_ARGUMENT_KEYS.
+    Only string values are yielded: a dict of arguments is serialized by Open
+    WebUI later and would need a walk of its own.
     """
+
+    def keys_of(holder):
+        if isinstance(holder, dict):
+            for key in TOOL_CALL_ARGUMENT_KEYS:
+                if isinstance(holder.get(key), str):
+                    yield holder, key
 
     tool_calls = message.get("tool_calls")
     if isinstance(tool_calls, list):
         for tool_call in tool_calls:
-            function = tool_call.get("function") if isinstance(tool_call, dict) else None
-            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
-                yield function
+            if isinstance(tool_call, dict):
+                yield from keys_of(tool_call.get("function"))
 
     output = message.get("output")
     if isinstance(output, list):
         for item in output:
             if not isinstance(item, dict) or item.get("type") != "function_call":
                 continue
-            if isinstance(item.get("arguments"), str):
-                yield item
-            provider_function = item.get("provider_function")
-            if isinstance(provider_function, dict) and isinstance(
-                provider_function.get("arguments"), str
-            ):
-                yield provider_function
+            yield from keys_of(item)
+            yield from keys_of(item.get("provider_function"))
 
 
 def _apply_to_message_text(
@@ -667,8 +678,8 @@ def _apply_to_message_text(
     hits: List[str] = []
 
     if json_transform is not None:
-        for holder in _tool_call_argument_holders(message):
-            holder["arguments"], hit = json_transform(holder["arguments"])
+        for holder, key in _tool_call_argument_holders(message):
+            holder[key], hit = json_transform(holder[key])
             hits.extend(hit)
 
     content = message.get("content")
@@ -709,7 +720,7 @@ def _message_text(message: Dict[str, Any]) -> str:
     # only ever reached a tool, and a placeholder in there is as orphaned as
     # one in the text.
     texts.extend(
-        holder["arguments"] for holder in _tool_call_argument_holders(message)
+        holder[key] for holder, key in _tool_call_argument_holders(message)
     )
 
     return "\n\n".join(text for text in texts if text)
